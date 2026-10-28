@@ -11,6 +11,21 @@ from lightop import (
 )
 
 
+# Mirrors try_launch_swiglu_clamp_quant_fast: SiLU without smooth on 16-bit
+# input with these hidden sizes keeps clamp -> SiLU -> mul in FP32 (same as
+# the FP8 act_and_mul kernel) instead of rounding each step to BF16.
+_FAST_SILU_HIDDEN = {512, 1024, 1536, 2048, 3072, 4096}
+
+
+def _uses_fp32_silu(input, use_gelu=False, smooth_scale=None):
+    return (
+        not use_gelu
+        and smooth_scale is None
+        and input.element_size() == 2
+        and input.shape[-1] // 2 in _FAST_SILU_HIDDEN
+    )
+
+
 def _reference(
     input: torch.Tensor,
     limit: float,
@@ -18,7 +33,11 @@ def _reference(
     smooth_scale: torch.Tensor | None = None,
 ):
     hidden = input.shape[-1] // 2
-    if use_gelu:
+    if _uses_fp32_silu(input, use_gelu, smooth_scale):
+        gate = input[..., :hidden].float().clamp(max=limit)
+        up = input[..., hidden:].float().clamp(min=-limit, max=limit)
+        activated = gate * torch.sigmoid(gate) * up
+    elif use_gelu:
         gate = input[..., :hidden]
         up = input[..., hidden:]
         activated = F.gelu(gate, approximate="none") * up
